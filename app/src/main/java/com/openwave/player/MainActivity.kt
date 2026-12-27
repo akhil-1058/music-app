@@ -15,6 +15,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import coil.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
+import androidx.media3.common.MimeTypes
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -37,9 +42,16 @@ import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class Song(val uri: String, val title: String) {
+data class Song(
+    val uri: String, val title: String, val artist: String = "",
+    val artwork: String = "", val sourcePage: String = ""
+) {
+    val online get() = uri.startsWith("https://api.audius.co/v1/tracks/")
     fun toMediaItem() = MediaItem.Builder().setMediaId(uri).setUri(uri)
-        .setMediaMetadata(MediaMetadata.Builder().setTitle(title).build()).build()
+        .apply { if (online) setMimeType(MimeTypes.AUDIO_MPEG) }
+        .setMediaMetadata(MediaMetadata.Builder().setTitle(title).setArtist(artist)
+            .setArtworkUri(artwork.takeIf { it.isNotBlank() }?.let { Uri.parse(it) })
+            .setExtras(Bundle().apply { putString("sourcePage",sourcePage) }).build()).build()
 }
 private val ink = Color(0xFF101820)
 private val panel = Color(0xFF1D2B36)
@@ -72,16 +84,52 @@ class MainActivity : ComponentActivity() {
 
     private fun readSongs(key: String): List<Song> = runCatching {
         val a = JSONArray(prefs.getString(key, "[]") ?: "[]")
-        (0 until a.length()).map { a.getJSONObject(it).let { s -> Song(s.getString("uri"),s.getString("title")) } }
+        (0 until a.length()).map { a.getJSONObject(it).let { s -> Song(s.getString("uri"),s.getString("title"),s.optString("artist"),s.optString("artwork"),s.optString("sourcePage")) } }
     }.getOrDefault(emptyList())
     private fun saveSongs(key: String, songs: List<Song>) {
         val a = JSONArray()
-        songs.forEach { a.put(JSONObject().put("uri", it.uri).put("title", it.title)) }
+        songs.forEach { a.put(JSONObject().put("uri", it.uri).put("title", it.title).put("artist",it.artist).put("artwork",it.artwork).put("sourcePage",it.sourcePage)) }
         prefs.edit().putString(key,a.toString()).apply()
     }
     private fun titleOf(uri: Uri): String = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use {
         if (it.moveToFirst()) it.getString(0).substringBeforeLast(".") else null
     } ?: "Audio track"
+
+    private fun openPage(url: String) {
+        if (url.startsWith("https://audius.co/") || url == "https://audius.co" || url.startsWith("https://redirect.audius.co/"))
+            runCatching { startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url))) }
+    }
+
+    @Composable
+    private fun TrackArtwork(song: Song?, modifier: Modifier = Modifier) {
+        Box(modifier.clip(RoundedCornerShape(14.dp)).background(panel),contentAlignment=Alignment.Center) {
+            Icon(Icons.Default.GraphicEq,null,tint=accent)
+            if (song?.artwork?.startsWith("https://")==true)
+                AsyncImage(model=song.artwork,contentDescription=null,modifier=Modifier.fillMaxSize(),contentScale=ContentScale.Crop)
+        }
+    }
+
+    @Composable
+    private fun TrackRow(song: Song, liked: Boolean, onPlay: ()->Unit, onLike: ()->Unit, onNext: ()->Unit, onAdd: ()->Unit) {
+        Row(Modifier.fillMaxWidth().padding(vertical=6.dp),verticalAlignment=Alignment.CenterVertically) {
+            TrackArtwork(song,Modifier.size(48.dp))
+            Column(Modifier.weight(1f).clickable(onClick=onPlay).padding(horizontal=12.dp,vertical=8.dp)) {
+                Text(song.title,maxLines=2,overflow=TextOverflow.Ellipsis,fontWeight=FontWeight.Medium)
+                Text(if(song.online) listOf(song.artist,"Audius").filter{it.isNotBlank()}.joinToString(" · ") else "On device",color=Color(0xFFB2C1CB),fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+            }
+            IconButton(onClick=onLike) { Icon(if(liked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,"Favourite") }
+            var menu by remember { mutableStateOf(false) }
+            Box {
+                IconButton(onClick={menu=true}){Icon(Icons.Default.MoreVert,"Track options")}
+                DropdownMenu(menu,{menu=false}) {
+                    DropdownMenuItem(text={Text("Play")},onClick={onPlay();menu=false})
+                    DropdownMenuItem(text={Text("Play next")},onClick={onNext();menu=false})
+                    DropdownMenuItem(text={Text("Add to queue")},onClick={onAdd();menu=false})
+                    if(song.online) DropdownMenuItem(text={Text("Open on Audius")},onClick={openPage(song.sourcePage);menu=false})
+                }
+            }
+        }
+    }
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
@@ -89,7 +137,15 @@ class MainActivity : ComponentActivity() {
         var library by remember { mutableStateOf(readSongs("songs")) }
         var queue by remember { mutableStateOf(readSongs("queue")) }
         var likes by remember { mutableStateOf(prefs.getStringSet("likes", emptySet())?.toSet() ?: emptySet()) }
-        var tab by remember { mutableStateOf("Library") }
+        var tab by remember { mutableStateOf("Home") }
+        var onlineEnabled by remember { mutableStateOf(prefs.getBoolean("onlineEnabled",false)) }
+        var onlineSearch by remember { mutableStateOf(true) }
+        val provider = remember { AudiusCatalog() }
+        var trending by remember { mutableStateOf(emptyList<Song>()) }
+        var results by remember { mutableStateOf(emptyList<Song>()) }
+        var catalogueLoading by remember { mutableStateOf(false) }
+        var catalogueError by remember { mutableStateOf("") }
+        var refresh by remember { mutableIntStateOf(0) }
         var query by remember { mutableStateOf("") }
         var playing by remember { mutableStateOf(false) }
         var current by remember { mutableStateOf("") }
@@ -99,6 +155,29 @@ class MainActivity : ComponentActivity() {
         var repeat by remember { mutableIntStateOf(Player.REPEAT_MODE_OFF) }
         var error by remember { mutableStateOf("") }
         val c = controller
+        LaunchedEffect(tab, onlineEnabled, onlineSearch, query, refresh) {
+            if (!onlineEnabled || (tab != "Home" && !(tab == "Search" && onlineSearch))) {
+                catalogueLoading = false
+                return@LaunchedEffect
+            }
+            catalogueError = ""
+            if (tab == "Search" && query.trim().length < 2) {
+                results = emptyList()
+                catalogueLoading = false
+                return@LaunchedEffect
+            }
+            catalogueLoading = true
+            if (tab == "Search") results = emptyList()
+            try {
+                if (tab == "Home") trending = provider.trending()
+                else {
+                    delay(400)
+                    results = provider.search(query.trim())
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { catalogueError = "Online catalogue is temporarily unavailable. Try again." }
+            finally { catalogueLoading = false }
+        }
         fun sync() {
             if (c == null) return
             playing = c.isPlaying
@@ -109,7 +188,9 @@ class MainActivity : ComponentActivity() {
             repeat = c.repeatMode
             queue = (0 until c.mediaItemCount).map { i ->
                 val item = c.getMediaItemAt(i)
-                Song(item.mediaId, item.mediaMetadata.title?.toString() ?: "Track")
+                Song(item.mediaId, item.mediaMetadata.title?.toString() ?: "Track",
+                    item.mediaMetadata.artist?.toString().orEmpty(), item.mediaMetadata.artworkUri?.toString().orEmpty(),
+                    item.mediaMetadata.extras?.getString("sourcePage").orEmpty())
             }
             saveSongs("queue", queue)
             prefs.edit().putInt("index",c.currentMediaItemIndex).putLong("position",pos).apply()
@@ -122,7 +203,7 @@ class MainActivity : ComponentActivity() {
             }
             val listener = object : Player.Listener {
                 override fun onEvents(player: Player, events: Player.Events) { sync() }
-                override fun onPlayerError(e: androidx.media3.common.PlaybackException) { error = "Could not play this audio file. Check that it still exists." }
+                override fun onPlayerError(e: androidx.media3.common.PlaybackException) { error = "Playback failed. The file or online source may be unavailable." }
             }
             c?.addListener(listener)
             sync()
@@ -151,6 +232,7 @@ class MainActivity : ComponentActivity() {
             if (uris.isNotEmpty() && added.isEmpty()) error = "Unable to access the selected files."
         }
         fun play(song: Song) {
+            if (song.online && !onlineEnabled) return
             c?.run {
                 val idx = queue.indexOfFirst { it.uri == song.uri }
                 if (idx >= 0) seekTo(idx,0) else { addMediaItem(song.toMediaItem()); seekTo(mediaItemCount-1,0) }
@@ -158,6 +240,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         fun add(song: Song, next: Boolean) {
+            if (song.online && !onlineEnabled) return
             c?.run {
                 if (queue.any { it.uri==song.uri }) return@run
                 if (next && mediaItemCount>0) addMediaItem((currentMediaItemIndex+1).coerceIn(0,mediaItemCount),song.toMediaItem()) else addMediaItem(song.toMediaItem())
@@ -169,7 +252,7 @@ class MainActivity : ComponentActivity() {
             Column {
                 if (active != null) {
                     Row(Modifier.fillMaxWidth().background(panel).clickable { tab="Player" }.padding(14.dp),verticalAlignment=Alignment.CenterVertically) {
-                        Icon(Icons.Default.GraphicEq,null,tint=accent)
+                        TrackArtwork(active, Modifier.size(44.dp))
                         Spacer(Modifier.width(12.dp))
                         Text(active.title,Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
                         IconButton(onClick={ if (playing) c?.pause() else c?.play() }) { Icon(if(playing) Icons.Default.Pause else Icons.Default.PlayArrow,if(playing) "Pause" else "Play") }
@@ -177,7 +260,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 NavigationBar(containerColor=ink) {
-                    listOf("Library" to Icons.Default.LibraryMusic, "Search" to Icons.Default.Search,"Queue" to Icons.Default.QueueMusic,"Player" to Icons.Default.Headphones).forEach { (name,icon) ->
+                    listOf("Home" to Icons.Default.Home, "Search" to Icons.Default.Search,"Library" to Icons.Default.LibraryMusic,"Queue" to Icons.Default.QueueMusic).forEach { (name,icon) ->
                         NavigationBarItem(selected=tab==name,onClick={tab=name},icon={Icon(icon,name)},label={Text(name)})
                     }
                 }
@@ -188,30 +271,69 @@ class MainActivity : ComponentActivity() {
                 Text(tab,fontSize=34.sp,fontWeight=FontWeight.Bold)
                 Spacer(Modifier.height(16.dp))
                 if(error.isNotEmpty()) { Text(error,color=MaterialTheme.colorScheme.error); TextButton(onClick={error=""}){Text("Dismiss")} }
+                fun toggleLike(song: Song) {
+                    likes = if (song.uri in likes) likes - song.uri else likes + song.uri
+                    prefs.edit().putStringSet("likes",likes).apply()
+                }
                 when(tab) {
-                    "Library","Search" -> {
-                        if(tab=="Search") OutlinedTextField(query,{query=it},Modifier.fillMaxWidth(),label={Text("Search your library")},singleLine=true)
-                        else Button(onClick={import.launch(arrayOf("audio/*"))},Modifier.fillMaxWidth()) { Icon(Icons.Default.Add,null); Text("Import audio") }
-                        Spacer(Modifier.height(12.dp))
-                        Text(if(library.isEmpty()) "Add audio files from your device to begin. Your library stays on your phone." else "${library.size} tracks",color=Color(0xFFB2C1CB))
-                        LazyColumn {
-                            itemsIndexed(library.filter { query.isBlank() || tab!="Search" || it.title.contains(query,true) }) { _,song ->
-                                Row(Modifier.fillMaxWidth().padding(vertical=5.dp),verticalAlignment=Alignment.CenterVertically) {
-                                    Icon(Icons.Default.MusicNote,null,tint=accent)
-                                    Text(song.title,Modifier.weight(1f).clickable { play(song) }.padding(12.dp),maxLines=2)
-                                    IconButton(onClick={
-                                        likes=if(song.uri in likes) likes-song.uri else likes+song.uri
-                                        prefs.edit().putStringSet("likes",likes).apply()
-                                    }) { Icon(if(song.uri in likes) Icons.Default.Favorite else Icons.Default.FavoriteBorder,"Favourite") }
-                                    var menu by remember { mutableStateOf(false) }
-                                    Box {
-                                        IconButton(onClick={menu=true}) { Icon(Icons.Default.MoreVert,"Track options") }
-                                        DropdownMenu(menu,{menu=false}) {
-                                            DropdownMenuItem(text={Text("Play next")},onClick={add(song,true);menu=false})
-                                            DropdownMenuItem(text={Text("Add to queue")},onClick={add(song,false);menu=false})
-                                        }
-                                    }
+                    "Home", "Search" -> {
+                        if (tab == "Search") {
+                            OutlinedTextField(query,{query=it},Modifier.fillMaxWidth(),label={Text("Search songs, artists")},singleLine=true)
+                            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                                FilterChip(onlineSearch,{onlineSearch=true},label={Text("Online")})
+                                FilterChip(!onlineSearch,{onlineSearch=false},label={Text("On device")})
+                            }
+                        }
+                        if (tab=="Search" && !onlineSearch) {
+                            LazyColumn {
+                                itemsIndexed(library.filter { it.title.contains(query,true) }) { _,song ->
+                                    TrackRow(song,song.uri in likes,{play(song)},{toggleLike(song)},{add(song,true)},{add(song,false)})
                                 }
+                            }
+                        } else if (!onlineEnabled) {
+                            Card(Modifier.fillMaxWidth(), colors=CardDefaults.cardColors(containerColor=panel)) {
+                                Column(Modifier.padding(20.dp),verticalArrangement=Arrangement.spacedBy(10.dp)) {
+                                    Text("Explore music online",fontSize=22.sp,fontWeight=FontWeight.Bold)
+                                    Text("Connect to Audius to discover music available for third-party playback. Your search terms and playback requests are sent to Audius. No OpenWave account is needed.")
+                                    TextButton(onClick={openPage("https://redirect.audius.co/documents/ApiTerms.pdf")}){Text("Audius API terms")}
+                                    TextButton(onClick={openPage("https://audius.co/documents/PrivacyPolicy.pdf")}){Text("Audius privacy policy")}
+                                    Button(onClick={onlineEnabled=true;prefs.edit().putBoolean("onlineEnabled",true).apply()}) { Text("Agree & enable online music") }
+                                    TextButton(onClick={tab="Library"}) { Text("Use local library instead") }
+                                }
+                            }
+                        } else {
+                            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                                Text(if(tab=="Home")"Trending on Audius" else "Search results",Modifier.weight(1f),fontSize=19.sp,fontWeight=FontWeight.SemiBold)
+                                IconButton(onClick={refresh++}){Icon(Icons.Default.Refresh,"Refresh")}
+                            }
+                            if(catalogueLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                            if(catalogueError.isNotEmpty()) { Text(catalogueError,color=MaterialTheme.colorScheme.error); TextButton(onClick={refresh++}){Text("Retry")} }
+                            val songs=if(tab=="Home") trending else results
+                            if(!catalogueLoading && catalogueError.isEmpty() && songs.isEmpty()) Text(if(tab=="Search" && query.trim().length<2)"Enter at least two characters." else "No eligible tracks found.")
+                            LazyColumn(Modifier.weight(1f)) {
+                                itemsIndexed(songs) { _,song ->
+                                    TrackRow(song,song.uri in likes,{play(song)},{toggleLike(song)},{add(song,true)},{add(song,false)})
+                                }
+                            }
+                            TextButton(onClick={
+                                onlineEnabled=false
+                                prefs.edit().putBoolean("onlineEnabled",false).apply()
+                                c?.let { player ->
+                                    if(player.currentMediaItem?.mediaId?.startsWith("https://api.audius.co/v1/tracks/")==true) player.pause()
+                                    for(i in player.mediaItemCount-1 downTo 0)
+                                        if(player.getMediaItemAt(i).mediaId.startsWith("https://api.audius.co/v1/tracks/")) player.removeMediaItem(i)
+                                }
+                                trending=emptyList();results=emptyList()
+                            }) { Text("Disconnect Audius") }
+                        }
+                    }
+                    "Library" -> {
+                        Button(onClick={import.launch(arrayOf("audio/*"))},Modifier.fillMaxWidth()) { Icon(Icons.Default.Add,null); Text("Import audio") }
+                        Spacer(Modifier.height(12.dp))
+                        Text(if(library.isEmpty()) "Add audio files from your device." else "${library.size} local tracks",color=Color(0xFFB2C1CB))
+                        LazyColumn {
+                            itemsIndexed(library) { _,song ->
+                                TrackRow(song,song.uri in likes,{play(song)},{toggleLike(song)},{add(song,true)},{add(song,false)})
                             }
                         }
                     }
@@ -232,11 +354,11 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     else -> {
-                        Box(Modifier.fillMaxWidth().aspectRatio(1f).background(panel,RoundedCornerShape(28.dp)),contentAlignment=Alignment.Center) {
-                            Icon(Icons.Default.GraphicEq,null,Modifier.size(112.dp),tint=accent)
-                        }
+                        TrackArtwork(active,Modifier.fillMaxWidth().aspectRatio(1f))
                         Spacer(Modifier.height(20.dp))
                         Text(active?.title ?: "Nothing playing",fontSize=24.sp,fontWeight=FontWeight.Bold,maxLines=2)
+                        if (active?.artist?.isNotBlank()==true) Text(active.artist,color=Color(0xFFB2C1CB))
+                        if (active?.online==true) TextButton(onClick={openPage(active.sourcePage.ifBlank { "https://audius.co" })}){Text("Artist / track on Audius")}
                         Slider(value=if(duration>0) (pos.toFloat()/duration).coerceIn(0f,1f) else 0f,onValueChange={if(duration>0)c?.seekTo((it*duration).toLong())},enabled=duration>0)
                         Text("${pos/60000}:${(pos/1000%60).toString().padStart(2,'0')} / ${duration/60000}:${(duration/1000%60).toString().padStart(2,'0')}")
                         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceEvenly,verticalAlignment=Alignment.CenterVertically) {

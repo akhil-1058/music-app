@@ -25,3 +25,10 @@ Source-only handoff. The Android SDK, Gradle and an Android emulator were unavai
 - Do not bypass provider restrictions, advertising, access controls or download restrictions.
 
 No app name or package identity is finalized.
+
+## 0.2 alpha — online discovery
+- The Home and Search screens optionally connect to the official Audius public API after the listener sees the provider terms and privacy policy.
+- Only publicly streamable, non-gated tracks are displayed; playback uses the official stream endpoint and relies on the provider's access decisions. No hosted music, credential bypass, download or automatic fallback.
+- Online search, trending, artist names/artwork, queue integration and on-device search are included. The catalog has independent artists and does not promise mainstream coverage or all languages.
+- Online streaming requires connectivity. Disconnect Audius to remove online queue items. No paid service or secret is embedded.
+- Version 0.2 must be built and tested on the device before being considered stable.
